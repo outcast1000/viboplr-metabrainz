@@ -1,0 +1,50 @@
+{
+  "id": "metabrainz",
+  "name": "MetaBrainz",
+  "version": "0.1.0",
+  "author": "Viboplr",
+  "description": "Similar songs and community tags from ListenBrainz and MusicBrainz, the open music databases. Adds a Similar Tracks tab to song pages, suggests tags in every tag editor, helps radio for songs you don't own, and can pick what plays next when the queue runs out. No account needed.",
+  "minAppVersion": "1.0.110",
+  "stability": "experimental",
+  "homepage": "https://github.com/outcast1000/viboplr-metabrainz",
+  "updateUrl": "https://github.com/outcast1000/viboplr-metabrainz/releases/latest/download/update.json",
+  "icon": "M11 2 3 6.5v11L11 22zM13 2l8 4.5v11L13 22z",
+  "runtime": "worker",
+  "permissions": [
+    "network:labs.api.listenbrainz.org",
+    "network:api.listenbrainz.org",
+    "playback:control",
+    "plugins:call",
+    "library:read"
+  ],
+  "permissionReasons": {
+    "network:labs.api.listenbrainz.org": "Find a song on ListenBrainz by its artist and title, and get songs similar to it",
+    "network:api.listenbrainz.org": "Read the tags people gave a song, its album and its artist on MusicBrainz",
+    "playback:control": "Suggest what plays next when the queue runs out, if you turn on Similar in Settings → Playback → Auto-continue",
+    "plugins:call": "Check whether something can play songs you don't own (such as yt-dlp) before suggesting them",
+    "library:read": "Pick only songs you own when nothing else can play the rest"
+  },
+  "contributes": {
+    "autoContinue": {
+      "name": "ListenBrainz"
+    },
+    "informationTypes": [
+      {
+        "id": "similar_tracks",
+        "name": "Similar Tracks",
+        "description": "Songs people play alongside this one, from ListenBrainz",
+        "entity": "track",
+        "displayKind": "ranked_list",
+        "ttl": 2592000
+      },
+      {
+        "id": "track_tags",
+        "name": "Community Tags",
+        "description": "Genres and tags people gave the song, its album and its artist on MusicBrainz",
+        "entity": "track",
+        "displayKind": "tag_list",
+        "ttl": 2592000
+      }
+    ]
+  }
+}
