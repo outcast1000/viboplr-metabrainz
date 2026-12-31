@@ -14,13 +14,15 @@
     "network:labs.api.listenbrainz.org",
     "network:api.listenbrainz.org",
     "playback:control",
-    "plugins:call"
+    "plugins:call",
+    "library:read"
   ],
   "permissionReasons": {
     "network:labs.api.listenbrainz.org": "Find a song on ListenBrainz by its artist and title, and get songs similar to it",
     "network:api.listenbrainz.org": "Read the tags people gave a song, its album and its artist on MusicBrainz",
     "playback:control": "Suggest what plays next when the queue runs out, if you turn on Similar in Settings → Playback → Auto-continue",
-    "plugins:call": "Check that something can play songs you don't own (such as yt-dlp) before suggesting them"
+    "plugins:call": "Check whether something can play songs you don't own (such as yt-dlp) before suggesting them",
+    "library:read": "Pick only songs you own when nothing else can play the rest"
   },
   "contributes": {
     "autoContinue": {

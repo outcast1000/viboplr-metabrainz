@@ -13,6 +13,9 @@ Viboplr plugin `metabrainz` ("MetaBrainz"). Plugin = `index.js` (a function body
   `metadata/recording?inc=tag` carries MusicBrainz's tags.
 - **Song by artist and title.** `acr-lookup` (exact, folded) first, then `recording-search`, which ranks covers beside
   the song: a result counts only when `titleKey` is equal and `sameArtist` holds.
+- **Compare songs with `sameSong`, never by key equality:** credits differ ("Queen" / "Queen & David Bowie").
+- **An exact hit can be a recording nobody plays.** With nothing similar, `similarOrAlternates` tries the song's others.
+- **Auto-continue has 15s in the host**; `within` keeps the answer under it and lets late work fill the memory.
 - **The edition rule is Vibo's** (`stripEdition` ports `src/utils/normalize.ts` there). "Live", "Mono", "Demo" are
   different recordings.
 - **A failure is never "nothing found".** Errors throw, reach the host as `{ status: "error", message }`, and are not

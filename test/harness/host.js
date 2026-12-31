@@ -43,6 +43,7 @@ function makeHost(opts = {}) {
     },
     informationTypes: { onFetch(id, handler) { info[id] = handler; } },
     playback: { onAutoContinue(handler) { need("playback:control"); host.autoContinue = handler; } },
+    library: { async findTrack({ title }) { need("library:read"); return (opts.owned || []).includes(title) ? [{ title }] : []; } },
     plugins: { async list() { need("plugins:call"); return opts.plugins || [{ enabled: true, status: "active", capabilities: { streamResolvers: 1 } }]; } },
   };
   return host;

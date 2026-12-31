@@ -28,6 +28,14 @@ var MAX_SIMILAR_ITEMS = 50;
 var MAX_TAGS = 15;
 var MAX_SUGGESTIONS = 20;
 var SEED_RETURN_CHANCE = 0.25;
+// Other recordings of a song tried when the first has nothing similar.
+var MAX_ALTERNATES = 3;
+// The host drops an answer after 15s: the first seed gets most of that, and
+// what is left goes to the second (whose songs are usually remembered already).
+var AUTO_FIRST_SEED_MS = 9000;
+var AUTO_BUDGET_MS = 13000;
+// Without a source plugin only songs in the library can play.
+var MAX_LIBRARY_CHECKS = 30;
 
 var api = null;
 
@@ -66,30 +74,55 @@ function stripEdition(title) {
   return t.replace(/\s{2,}/g, " ").trim() || original;
 }
 
+// "Umbrella (feat. JAY-Z)" → "Umbrella": MusicBrainz names guests in the
+// artist credit, never in the title. Outside brackets the dot is required:
+// "The Feat of Strength" is a title.
+function stripGuests(title) {
+  var original = String(title || "").trim();
+  var t = original
+    .replace(/\s*[(\[]\s*(?:feat\.?|ft\.?|featuring)\s[^)\]]*[)\]]/gi, "")
+    .replace(/\s+(?:feat\.|ft\.|featuring)\s+[^()\[\]]*?(?=\s+[-–—]\s|\s*[(\[]|$)/i, "");
+  return t.replace(/\s{2,}/g, " ").trim() || original;
+}
+
+function plainTitle(title) {
+  return stripEdition(stripGuests(title));
+}
+
 function titleKey(title) {
-  return fold(stripEdition(title)).replace(/ & /g, " and ").replace(NOT_ALNUM, "");
+  return fold(plainTitle(title)).replace(/ & /g, " and ").replace(NOT_ALNUM, "");
 }
 
 function artistKey(name) {
   return fold(name).replace(/^the\s+/, "").replace(/ & /g, " and ").replace(NOT_ALNUM, "");
 }
 
-// The artists in a credit: "Goat, MC Yallah" → goat, mcyallah. "and" and "+"
-// are left alone, they sit inside band names.
+// The artists in a credit: "Goat, MC Yallah" → goat, mcyallah. "and" is
+// left alone, it sits inside band names. Only for comparing two credits.
 function creditKeys(credit) {
   return String(credit || "")
-    .split(/\s*[,;\/&]\s*|\s+(?:feat\.?|ft\.?|featuring|with|vs\.?|x)\s+/i)
+    .split(/\s*[,;\/&]\s*|\s+\+\s+|\s+(?:feat\.?|ft\.?|featuring|with|vs\.?|x)\s+/i)
     .map(artistKey)
     .filter(Boolean);
 }
 
-// The same credit, or one side's whole credit among the other's artists
-// ("Queen" / "Queen & David Bowie").
+// The same credit, or one side's artists all among the other's, in any order
+// and however they are joined ("Queen" / "Queen & David Bowie").
 function sameArtist(a, b) {
   var ka = artistKey(a);
   var kb = artistKey(b);
   if (!ka || !kb) return false;
-  return ka === kb || creditKeys(a).indexOf(kb) !== -1 || creditKeys(b).indexOf(ka) !== -1;
+  if (ka === kb) return true;
+  var la = creditKeys(a);
+  var lb = creditKeys(b);
+  if (la.indexOf(kb) !== -1 || lb.indexOf(ka) !== -1) return true;
+  var few = la.length <= lb.length ? la : lb;
+  var many = few === la ? lb : la;
+  return few.length > 0 && few.every(function (k) { return many.indexOf(k) !== -1; });
+}
+
+function sameSong(artistA, titleA, artistB, titleB) {
+  return titleKey(titleA) === titleKey(titleB) && sameArtist(artistA, artistB);
 }
 
 function songKey(artist, title) {
@@ -222,22 +255,20 @@ function param(name, value) {
   return name + "=" + encodeURIComponent(value);
 }
 
+// Every recording of the song a fuzzy search finds. It ranks covers and other
+// versions alongside the song: only a result with both names right counts.
+async function searchRecordings(artist, title) {
+  var found = await getList(LABS + "recording-search/json?" + param("query", artist + " " + plainTitle(title)));
+  return found
+    .filter(function (r) { return r && r.recording_mbid && sameSong(r.artist_credit_name, r.recording_name, artist, title); })
+    .map(function (r) { return r.recording_mbid; });
+}
+
 async function lookUpRecording(artist, title) {
-  var clean = stripEdition(title);
   // An exact match on both names (case, accents and punctuation ignored).
-  var exact = await getList(LABS + "acr-lookup/json?" + param("artist_credit_name", artist) + "&" + param("recording_name", clean));
+  var exact = await getList(LABS + "acr-lookup/json?" + param("artist_credit_name", artist) + "&" + param("recording_name", plainTitle(title)));
   if (exact[0] && exact[0].recording_mbid) return exact[0].recording_mbid;
-  // A fuzzy search, which ranks covers and other versions alongside the song:
-  // only a result with both names right counts.
-  var found = await getList(LABS + "recording-search/json?" + param("query", artist + " " + clean));
-  var want = titleKey(title);
-  for (var i = 0; i < found.length; i++) {
-    var r = found[i];
-    if (r && r.recording_mbid && titleKey(r.recording_name) === want && sameArtist(r.artist_credit_name, artist)) {
-      return r.recording_mbid;
-    }
-  }
-  return null;
+  return (await searchRecordings(artist, title))[0] || null;
 }
 
 async function findRecording(artist, title) {
@@ -257,35 +288,57 @@ async function findRecording(artist, title) {
 // ---------------------------------------------------------------------------
 var similarMemo = new Map(); // mbid → { at, songs }
 
-// [{ title, artist, album, score }], best first, each song once.
+async function similarTo(id) {
+  var rows = await getList(LABS + "similar-recordings/json?" + param("recording_mbids", id) + "&" + param("algorithm", SIMILAR_ALGORITHM));
+  return rows
+    .filter(function (r) { return r && r.recording_name && r.artist_credit_name && r.score > 0; })
+    .sort(function (a, b) { return b.score - a.score; })
+    .map(function (r) {
+      return { title: r.recording_name, artist: r.artist_credit_name, album: r.release_name || null, score: r.score };
+    });
+}
+
+function memoSimilar(id, songs) {
+  similarMemo.delete(id);
+  similarMemo.set(id, { at: Date.now(), songs: songs });
+  if (similarMemo.size > SIMILAR_MEMO_MAX) similarMemo.delete(similarMemo.keys().next().value);
+}
+
+// The exact lookup can land on a recording nobody plays ("Under Pressure" by
+// "Queen" is one on a compilation). When it has nothing, the song's other
+// recordings are tried, and the one that has something is remembered instead.
+async function similarOrAlternates(id, artist, title) {
+  var songs = await similarTo(id);
+  if (songs.length === 0) {
+    var others = (await searchRecordings(artist, title)).filter(function (o) { return o !== id; }).slice(0, MAX_ALTERNATES);
+    for (var i = 0; i < others.length && songs.length === 0; i++) {
+      songs = await similarTo(others[i]);
+      if (songs.length > 0) {
+        rememberLookup(songKey(artist, title), others[i]);
+        memoSimilar(others[i], songs);
+      }
+    }
+  }
+  memoSimilar(id, songs);
+  return songs;
+}
+
+// [{ title, artist, album, score }], best first, each song once, never the
+// song itself.
 async function similarSongs(artist, title) {
   var id = await findRecording(artist, title);
   if (!id) return [];
   var memo = similarMemo.get(id);
-  var songs = memo && Date.now() - memo.at < SIMILAR_MEMO_TTL ? memo.songs : null;
-  if (!songs) {
-    songs = await shared("similar:" + id, async function () {
-      var rows = await getList(LABS + "similar-recordings/json?" + param("recording_mbids", id) + "&" + param("algorithm", SIMILAR_ALGORITHM));
-      var list = rows
-        .filter(function (r) { return r && r.recording_name && r.artist_credit_name && r.score > 0; })
-        .sort(function (a, b) { return b.score - a.score; })
-        .map(function (r) {
-          return { title: r.recording_name, artist: r.artist_credit_name, album: r.release_name || null, score: r.score };
-        });
-      similarMemo.delete(id);
-      similarMemo.set(id, { at: Date.now(), songs: list });
-      if (similarMemo.size > SIMILAR_MEMO_MAX) similarMemo.delete(similarMemo.keys().next().value);
-      return list;
-    });
-  }
-  var seen = {};
-  seen[songKey(artist, title)] = true;
-  return songs.filter(function (s) {
-    var key = songKey(s.artist, s.title);
-    if (seen[key]) return false;
-    seen[key] = true;
-    return true;
+  var songs = memo && Date.now() - memo.at < SIMILAR_MEMO_TTL
+    ? memo.songs
+    : await shared("similar:" + id, function () { return similarOrAlternates(id, artist, title); });
+  var kept = [];
+  songs.forEach(function (s) {
+    if (sameSong(s.artist, s.title, artist, title)) return;
+    if (kept.some(function (k) { return sameSong(k.artist, k.title, s.artist, s.title); })) return;
+    kept.push(s);
   });
+  return kept;
 }
 
 async function fetchSimilarTracks(entity) {
@@ -364,8 +417,8 @@ async function fetchTrackTags(entity) {
 // ---------------------------------------------------------------------------
 // Auto-continue
 // ---------------------------------------------------------------------------
-// Suggestions are songs by name: without a plugin that finds a source for them
-// there is nothing to play.
+// Suggestions are songs by name. A source plugin finds the ones the user doesn't
+// own; without one, only songs in the library can play.
 async function hasPlaybackSource() {
   if (!api.plugins || typeof api.plugins.list !== "function") return true;
   try {
@@ -387,10 +440,27 @@ function weightedShuffle(songs) {
     .map(function (x) { return x.s; });
 }
 
+async function onlyOwned(songs) {
+  if (!api.library || typeof api.library.findTrack !== "function") return [];
+  var copies = await Promise.all(songs.slice(0, MAX_LIBRARY_CHECKS).map(function (s) {
+    return api.library.findTrack({ title: s.title, artist: s.artist });
+  }));
+  return songs.filter(function (s, i) { return copies[i] && copies[i].length > 0; });
+}
+
+// The promise's value, or null once `ms` have passed. The work goes on, so what
+// it finds is remembered for the next time.
+function within(promise, ms) {
+  var timer;
+  var late = new Promise(function (resolve) { timer = setTimeout(function () { resolve(null); }, Math.max(0, ms)); });
+  return Promise.race([promise, late]).finally(function () { clearTimeout(timer); });
+}
+
 async function suggestNext(request) {
   var current = request && request.current;
   if (!current || !current.title || !current.artistName || request.formatFilter === "video") return null;
-  if (!(await hasPlaybackSource())) return null;
+  var started = Date.now();
+  var anySource = await hasPlaybackSource();
   var first = request.sessionSeed;
   var seeds = [{ title: current.title, artistName: current.artistName }];
   if (first && first.title && first.artistName && songKey(first.artistName, first.title) !== songKey(current.artistName, current.title)) {
@@ -399,15 +469,22 @@ async function suggestNext(request) {
     if (Math.random() < SEED_RETURN_CHANCE) seeds.unshift(first);
     else seeds.push(first);
   }
-  var skip = {};
-  seeds.concat(request.recent || []).forEach(function (r) {
-    if (r && r.title) skip[songKey(r.artistName, r.title)] = true;
-  });
-  for (var i = 0; i < seeds.length; i++) {
-    var songs = (await similarSongs(seeds[i].artistName, seeds[i].title)).filter(function (s) {
-      return !skip[songKey(s.artist, s.title)];
+  var skip = seeds.concat(request.recent || []).filter(function (r) { return r && r.title; });
+  function pick(seed) {
+    return similarSongs(seed.artistName, seed.title).then(function (songs) {
+      var fresh = songs.filter(function (s) {
+        return !skip.some(function (r) { return sameSong(s.artist, s.title, r.artistName, r.title); });
+      });
+      return anySource ? fresh : onlyOwned(fresh);
+    }).catch(function (e) {
+      api.log("warn", "Auto-continue from “" + seed.title + "” failed: " + message(e));
+      return null;
     });
-    if (songs.length > 0) {
+  }
+  for (var i = 0; i < seeds.length; i++) {
+    var budget = i === 0 && seeds.length > 1 ? AUTO_FIRST_SEED_MS : AUTO_BUDGET_MS;
+    var songs = await within(pick(seeds[i]), budget - (Date.now() - started));
+    if (songs && songs.length > 0) {
       var count = Math.max(1, Math.min(request.count || 8, MAX_SUGGESTIONS));
       return weightedShuffle(songs).slice(0, count).map(function (s) {
         return { title: s.title, artist_name: s.artist, album_title: s.album };

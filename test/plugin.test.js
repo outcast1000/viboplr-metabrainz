@@ -54,6 +54,9 @@ test("artists: a shared credit matches, a different artist doesn't", () => {
   assert.ok(sameArtist("Replacements", "The Replacements"));
   assert.ok(sameArtist("Queen", "Queen & David Bowie"));
   assert.ok(sameArtist("Goat, MC Yallah", "Goat"));
+  assert.ok(sameArtist("Goat, MC Yallah", "Goat feat. MC Yallah"));
+  assert.ok(sameArtist("MC Yallah & Goat", "Goat + MC Yallah"));
+  assert.ok(!sameArtist("Queen & David Bowie", "Queen + Adam Lambert"));
   assert.ok(!sameArtist("Jack Cookson", "Replacements"));
   assert.ok(!sameArtist("Pearl", "Pearl Jam"));
   assert.ok(!sameArtist("!!!", "???"));
@@ -191,11 +194,76 @@ test("auto-continue: the session's first song stands in when the current one has
   await plugin.deactivate();
 });
 
-test("auto-continue: null for video, no playback source, a nameless song or a failure", async () => {
+test("auto-continue: null for video, a nameless song or a failure", async () => {
   const h = start();
   assert.equal(await h.autoContinue(ask({ formatFilter: "video" })), null);
   assert.equal(await h.autoContinue(ask({ current: { title: "Black", artistName: null } })), null);
-  assert.equal(await start({}, { plugins: [] }).autoContinue(ask()), null);
   assert.equal(h.requests.length, 0);
   assert.equal(await start({ acr: { status: 500 } }).autoContinue(ask()), null);
+});
+
+test("auto-continue: without a source plugin, only songs in the library", async () => {
+  const h = start({}, { plugins: [], owned: ["Come as You Are"] });
+  assert.deepEqual((await h.autoContinue(ask())).map((s) => s.title), ["Come as You Are"]);
+  assert.equal(await start({}, { plugins: [] }).autoContinue(ask()), null);
+  await h.plugin.deactivate();
+});
+
+test("auto-continue answers before the host's 15 seconds, and keeps what came late", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1000000 });
+  const h = start();
+  const real = h.api.network.fetch;
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  h.api.network.fetch = async (...a) => { await gate; return real(...a); };
+  let answer = "waiting";
+  h.autoContinue(ask({ sessionSeed: { title: "Alive", artistName: "Pearl Jam" } })).then((a) => { answer = a; });
+  const settle = async () => { for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r)); };
+  for (let i = 0; i < 14; i++) { await settle(); t.mock.timers.tick(1000); }
+  await settle();
+  assert.equal(answer, null);
+  release();
+  await settle();
+  const asked = h.requests.length;
+  assert.ok((await h.autoContinue(ask())).length > 0);
+  assert.equal(h.requests.length, asked);
+});
+
+test("a guest named in the title doesn't hide the song", async () => {
+  assert.equal(titleKey("Umbrella (feat. JAY-Z)"), "umbrella");
+  assert.equal(titleKey("Get Lucky ft. Pharrell Williams - 2013 Remaster"), "getlucky");
+  assert.equal(titleKey("Song [Featuring X] (Live)"), titleKey("Song (Live)"));
+  assert.equal(titleKey("The Feat of Strength"), "thefeatofstrength");
+  const h = start({ acr: [], search: [{ recording_mbid: "u", recording_name: "Umbrella", artist_credit_name: "Rihanna feat. JAY‐Z" }] });
+  assert.equal((await h.info.similar_tracks(track("Rihanna", "Umbrella (feat. JAY-Z)"))).status, "ok");
+  assert.equal(h.requests[0].url.searchParams.get("recording_name"), "Umbrella");
+  await h.plugin.deactivate();
+});
+
+const UP = "Under Pressure";
+const pressure = (u) => {
+  if (u.pathname.startsWith("/acr")) return [{ recording_mbid: "obscure" }];
+  if (u.pathname.startsWith("/recording-search")) {
+    return [
+      { recording_mbid: "obscure", recording_name: UP, artist_credit_name: "Queen" },
+      { recording_mbid: "cover", recording_name: UP, artist_credit_name: "Somebody" },
+      { recording_mbid: "known", recording_name: UP, artist_credit_name: "Queen & David Bowie" },
+    ];
+  }
+  if (u.searchParams.get("recording_mbids") !== "known") return [];
+  return [{ recording_name: UP, artist_credit_name: "Queen & David Bowie", score: 9 }, { recording_name: "Africa", artist_credit_name: "Toto", score: 5 }];
+};
+
+test("a recording nobody plays gives way to the song's known one, which is remembered", async () => {
+  const h = makeHost({ route: pressure });
+  const plugin = loadPlugin();
+  plugin.activate(h.api);
+  const out = await h.info.similar_tracks(track("Queen", UP));
+  // Never the song itself, however the artist is credited.
+  assert.deepEqual(out.value.items.map((i) => i.name), ["Africa"]);
+  assert.ok(!h.requests.some((r) => r.url.searchParams.get("recording_mbids") === "cover"));
+  const next = await h.autoContinue(ask({ current: { title: UP, artistName: "Queen" } }));
+  assert.deepEqual(next.map((s) => s.title), ["Africa"]);
+  await plugin.deactivate();
+  assert.equal(h.store.lookups[0][1].id, "known");
 });
